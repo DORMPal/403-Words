@@ -1,18 +1,17 @@
 const { test } = require('node:test');
 const assert = require('node:assert');
 const http = require('http');
-const { handle } = require('../lib/handler');
-const { redisStore } = require('../lib/store');
+const { HostSession } = require('../public/game.js');
 
 let clock = Date.now();
-const call = async (body, now = clock) => (await handle(body, now)).body;
+let session = null;
 
-// ผู้เล่นจำลอง: เก็บ token ไว้ส่งทุกคำขอ
-function client(code, token) {
+// ผู้เล่นจำลอง: ส่งคำขอเข้า HostSession เหมือนส่งผ่าน WebRTC
+function client(token) {
   const c = {
-    code, token, last: null,
+    token, last: null,
     async act(action, data = {}) {
-      const r = await call({ action, code: c.code, token: c.token, ...data });
+      const r = session.handle({ action, token: c.token, ...data }, clock);
       if (r.state) c.last = r.state;
       return r;
     },
@@ -20,18 +19,18 @@ function client(code, token) {
   };
   return c;
 }
+const call = async (body) => session.handle(body, clock);
 
 async function setupRoom(n, settings) {
-  const res = await call({ action: 'create', name: 'P0', settings });
-  assert.ok(res.ok, res.error);
-  const cs = [client(res.code, res.token)];
+  session = HostSession.create({ name: 'P0', settings }, clock);
+  const cs = [client(session.hostToken)];
   for (let i = 1; i < n; i++) {
-    const j = await call({ action: 'join', code: res.code.toLowerCase(), name: `P${i}` });
+    const j = await call({ action: 'join', name: `P${i}` });
     assert.ok(j.ok, j.error);
-    cs.push(client(res.code, j.token));
+    cs.push(client(j.token));
   }
   for (const c of cs) await c.poll();
-  return { cs, code: res.code, ids: cs.map((c) => c.last.me) };
+  return { cs, code: session.room.code, ids: cs.map((c) => c.last.me) };
 }
 const P = (c, id) => c.last.players.find((p) => p.id === id);
 
@@ -116,81 +115,25 @@ test('team: team-kill penalty and early end when one team remains', async () => 
   assert.equal(p0.roundScore, -1 + 1 + 1 + 1);
 });
 
-test('rejoin with token, join errors, kick, host hand-off', async () => {
-  const { cs, code, ids } = await setupRoom(3, { mode: 'classic', category: 'custom', customWords: 'ก,ข,ค', duration: 60 });
-  assert.equal((await call({ action: 'join', code: 'ZZZZZ', name: 'x' })).ok, false);
-  assert.equal((await call({ action: 'join', code, name: 'P1' })).ok, false, 'duplicate name');
-  assert.equal((await call({ action: 'state', code, token: 'nope' })).gone, true);
+test('rejoin with token, join errors, kick, offline status, host cannot leave', async () => {
+  const { cs, ids } = await setupRoom(3, { mode: 'classic', category: 'custom', customWords: 'ก,ข,ค', duration: 60 });
+  assert.throws(() => HostSession.create({ name: 'x', settings: { category: 'custom', customWords: '' } }));
+  assert.equal((await call({ action: 'join', name: 'P1' })).ok, false, 'duplicate name');
+  assert.equal((await call({ action: 'state', token: 'nope' })).gone, true);
+  assert.equal((await call({ action: 'join', token: 'nope' })).gone, true, 'stale token is gone');
   assert.ok((await cs[0].act('kick', { playerId: ids[2] })).ok);
   assert.equal((await cs[2].poll()).gone, true, 'kicked player is gone');
+  assert.equal((await cs[0].act('leave')).ok, false, 'host must close room instead');
   await cs[0].act('start');
-  assert.equal((await call({ action: 'join', code, name: 'late' })).ok, false, 'in progress');
-  const again = await call({ action: 'join', code, token: cs[1].token });
+  assert.equal((await call({ action: 'join', name: 'late' })).ok, false, 'in progress');
+  const again = await call({ action: 'join', token: cs[1].token });
   assert.ok(again.ok);
   assert.equal(again.state.me, ids[1]);
   assert.ok(['ก', 'ข', 'ค'].includes(again.state.players.find((p) => p.id === ids[0]).word));
-  // หัวห้องหายไปนาน → P1 ได้เป็นหัวห้องแทน
-  const saved = clock;
-  clock += 26_000;
-  await cs[1].poll();
-  clock = saved;
-  assert.equal(cs[1].last.hostId, ids[1]);
-  assert.equal(P(cs[1], ids[0]).connected, false);
-});
-
-// ---------------------------------------------------------------------------
-// ทดสอบ adapter ของ Upstash Redis กับเซิร์ฟเวอร์ REST จำลอง
-// ---------------------------------------------------------------------------
-function fakeUpstash() {
-  const kv = new Map();
-  const hashes = new Map();
-  const exec = ([c, ...a]) => {
-    switch (c.toUpperCase()) {
-      case 'SET': {
-        const [k, v, ...opts] = a;
-        if (opts.map((o) => String(o).toUpperCase()).includes('NX') && kv.has(k)) return null;
-        kv.set(k, v);
-        return 'OK';
-      }
-      case 'GET': return kv.has(a[0]) ? kv.get(a[0]) : null;
-      case 'DEL': return Number(kv.delete(a[0]) || hashes.delete(a[0]));
-      case 'HSET': { const h = hashes.get(a[0]) || {}; h[a[1]] = a[2]; hashes.set(a[0], h); return 1; }
-      case 'HGETALL': return Object.entries(hashes.get(a[0]) || {}).flat();
-      case 'EXPIRE': return 1;
-      case 'EVAL': return kv.get(a[2]) === a[3] ? Number(kv.delete(a[2])) : 0;
-      default: return { error: `unknown ${c}` };
-    }
-  };
-  const srv = http.createServer((req, res) => {
-    let data = '';
-    req.on('data', (d) => (data += d));
-    req.on('end', () => {
-      if (req.headers.authorization !== 'Bearer t0k') return res.end(JSON.stringify({ error: 'unauthorized' }));
-      const body = JSON.parse(data);
-      // หน่วงเวลาเล็กน้อยเพื่อให้คำขอพร้อมกันแทรกกันได้จริง
-      setTimeout(() => {
-        const one = (cmd) => { const r = exec(cmd); return r && r.error ? r : { result: r }; };
-        res.end(JSON.stringify(req.url.endsWith('/pipeline') ? body.map(one) : one(body)));
-      }, Math.random() * 5);
-    });
-  });
-  return new Promise((r) => srv.listen(0, () => r({ srv, url: `http://localhost:${srv.address().port}` })));
-}
-
-test('redis store: lock prevents lost updates under concurrency', async () => {
-  const { srv, url } = await fakeUpstash();
-  try {
-    const store = redisStore(url, 't0k');
-    const room = { code: 'ABCDE', players: [{ id: 'a' }], n: 0 };
-    assert.equal(await store.createRoom(room), true);
-    assert.equal(await store.createRoom(room), false, 'NX prevents overwrite');
-    await Promise.all(Array.from({ length: 25 }, () => store.update('ABCDE', (r) => { r.n++; })));
-    const { room: after, presence } = await store.read('ABCDE', 'a', 123);
-    assert.equal(after.n, 25);
-    assert.deepEqual(presence, { a: 123 });
-    const missing = await store.read('NOPE1', null, 1);
-    assert.equal(missing.room, null);
-  } finally {
-    srv.close();
-  }
+  session.offline(ids[1]);
+  assert.equal(session.view(ids[0], clock).players.find((p) => p.id === ids[1]).connected, false);
+  // บันทึก/โหลดห้องคืน (หัวห้องรีเฟรชหน้า)
+  const restored = new HostSession(JSON.parse(JSON.stringify(session.toJSON())));
+  assert.equal(restored.view(ids[0], clock).state, 'playing');
+  assert.equal(restored.hostToken, cs[0].token);
 });

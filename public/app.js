@@ -35,26 +35,15 @@ function toast(msg, ms = 2400) {
   clearTimeout(toast.t);
   toast.t = setTimeout(() => $toast.classList.add('hidden'), ms);
 }
-async function api(action, data = {}) {
-  const sess = store.session;
-  try {
-    const res = await fetch('/api/game', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action, code: sess?.code, token: sess?.token, ...data }),
-    });
-    return await res.json();
-  } catch {
-    return { ok: false, network: true, error: 'เชื่อมต่อเซิร์ฟเวอร์ไม่ได้ ลองใหม่อีกครั้ง' };
-  }
-}
-// ส่งคำสั่งไปเซิร์ฟเวอร์ แล้วอัปเดตหน้าจอด้วยสถานะที่ได้กลับมา
-async function emit(action, data) {
-  const r = await api(action, data);
-  if (r.ok && r.token) store.session = { code: r.code, token: r.token };
+// ส่งคำสั่งไปหัวห้อง (หรือจัดการเองถ้าเราเป็นหัวห้อง) แล้วอัปเดตหน้าจอ
+async function emit(action, data = {}) {
+  let r;
+  if (action === 'create') r = await Net.createRoom(data);
+  else if (action === 'join') r = await Net.joinRoom(data.code, { name: data.name });
+  else r = await Net.request(action, data);
+  if (r.ok && r.token) store.session = { code: r.code, token: r.token, host: !!r.host };
   if (r.state) applyState(r.state);
-  if (!r.ok) (r.gone && store.session ? leftRoom(r.error) : toast(r.error || 'เกิดข้อผิดพลาด'));
-  if (r.ok && r.token) schedulePoll();
+  if (!r.ok) (r.gone && S ? leftRoom(r.error) : toast(r.error || 'เกิดข้อผิดพลาด'));
   return r;
 }
 const fmtPts = (n) => (n > 0 ? `+${n}` : `${n}`);
@@ -94,14 +83,9 @@ function beep() {
 }
 
 // ---------------------------------------------------------------- sync
-let lastServerNow = 0;
 let lastJson = '';
-let pollTimer = null;
-let netFails = 0;
 
 function applyState(st) {
-  if (st.serverNow < lastServerNow) return; // คำตอบเก่าที่มาถึงช้า
-  lastServerNow = st.serverNow;
   clockOffset = st.serverNow - Date.now();
   const json = JSON.stringify({ ...st, serverNow: 0 });
   if (json === lastJson && S) return; // ไม่มีอะไรเปลี่ยน ไม่ต้องวาดใหม่
@@ -119,43 +103,34 @@ function applyState(st) {
 }
 
 function leftRoom(msg) {
-  clearTimeout(pollTimer);
-  store.session = null; S = null; lastJson = ''; lastServerNow = 0; screen = 'home';
+  store.session = null; S = null; lastJson = ''; screen = 'home';
   history.replaceState(null, '', '/');
   closeModal();
   if (msg) toast(msg, 3500);
   render();
 }
 
-function schedulePoll() {
-  clearTimeout(pollTimer);
-  if (!store.session) return;
-  const fast = S && (S.state === 'playing' || S.state === 'guessing');
-  pollTimer = setTimeout(poll, document.hidden ? 5000 : fast ? 1000 : 1500);
-}
-async function poll() {
-  clearTimeout(pollTimer);
-  if (!store.session) return;
-  const r = await api('state');
-  if (r.ok) {
-    if (netFails >= 3) toast('เชื่อมต่อได้แล้ว');
-    netFails = 0;
-    applyState(r.state);
-  } else if (r.gone) return leftRoom(r.error);
-  else if (++netFails === 3) toast('การเชื่อมต่อหลุด กำลังลองใหม่…', 4000);
-  schedulePoll();
-}
-document.addEventListener('visibilitychange', () => !document.hidden && store.session && poll());
+Net.onState = applyState;
+Net.onGone = (msg) => leftRoom(msg);
+Net.onStatus = (msg) => toast(msg, 3000);
+
+// หัวห้องปิดแท็บ = ปิดห้อง จึงเตือนก่อน
+window.addEventListener('beforeunload', (e) => {
+  if (Net.isHost() && Net.peerCount() > 0) { e.preventDefault(); e.returnValue = ''; }
+});
 
 async function init() {
-  const r = await api('meta');
-  if (r.ok) meta = r.meta;
-  else toast(r.error || 'โหลดข้อมูลไม่สำเร็จ', 5000);
+  meta = Game.META;
+  render();
   // กลับเข้าห้องเดิมอัตโนมัติ (รีเฟรชหน้า / เปิดแอปใหม่)
   const sess = store.session;
   const urlCode = new URLSearchParams(location.search).get('room');
-  if (sess && (!urlCode || urlCode.toUpperCase() === sess.code)) await poll();
-  if (!S) render();
+  if (sess && (!urlCode || urlCode.toUpperCase() === sess.code)) {
+    toast('กำลังกลับเข้าห้องเดิม…', 4000);
+    const r = await Net.resume(sess);
+    if (r.state) applyState(r.state);
+    if (!r.ok) { store.session = null; toast(r.error || 'กลับเข้าห้องเดิมไม่ได้', 3500); }
+  }
 }
 
 // ---------------------------------------------------------------- render
@@ -201,7 +176,10 @@ function renderHome() {
     const name = getName(); if (!name) return;
     const code = document.getElementById('code').value.trim().toUpperCase();
     if (code.length < 5) return toast('กรุณาใส่รหัสห้อง 5 ตัว');
-    await emit('join', { code, name, token: null });
+    const btn = document.getElementById('joinBtn');
+    btn.disabled = true; btn.textContent = 'กำลังเชื่อมต่อ…';
+    const r = await emit('join', { code, name });
+    if (!r.ok && btn.isConnected) { btn.disabled = false; btn.textContent = 'เข้าห้อง'; }
   };
   document.getElementById('code').addEventListener('keydown', (e) => e.key === 'Enter' && document.getElementById('joinBtn').click());
   document.getElementById('createBtn').onclick = () => {
@@ -291,7 +269,10 @@ function renderCreate() {
   document.getElementById('go').onclick = async () => {
     const ta = document.getElementById('customWords');
     if (ta) draft.customWords = ta.value.split(/[\n,]/).map((w) => w.trim()).filter(Boolean);
-    await emit('create', { name: store.name, settings: draft });
+    const btn = document.getElementById('go');
+    btn.disabled = true; btn.textContent = 'กำลังเปิดห้อง…';
+    const r = await emit('create', { name: store.name, settings: draft });
+    if (!r.ok && btn.isConnected) { btn.disabled = false; btn.textContent = 'สร้างห้อง'; }
   };
 }
 
@@ -343,6 +324,7 @@ function renderLobby() {
         <button class="small secondary" id="copyCode">คัดลอกรหัส</button>
         <button class="small secondary" id="copyLink">คัดลอกลิงก์ชวนเพื่อน</button>
       </div>
+      ${host ? '<p class="muted mt">คุณคือหัวห้อง เกมทำงานอยู่บนเครื่องคุณ เปิดหน้านี้ค้างไว้ตลอดเกม (ถ้าเผลอรีเฟรช ห้องจะกลับมาเอง)</p>' : ''}
     </section>
     <section class="panel">
       <div class="spread"><h2>ผู้เล่น (${S.players.length})</h2>
@@ -359,7 +341,7 @@ function renderLobby() {
         ${S.players.length < 2 ? '<p class="muted center">ต้องมีผู้เล่นอย่างน้อย 2 คน (แนะนำ 3 คนขึ้นไป)</p>' : ''}` : ''}
       <div class="row" style="justify-content:center">
         ${host && S.players.some((p) => p.total) ? '<button class="ghost small" id="reset">รีเซ็ตคะแนนรวม</button>' : ''}
-        <button class="ghost small" id="leave">ออกจากห้อง</button>
+        <button class="ghost small" id="leave">${isHost() ? 'ปิดห้อง' : 'ออกจากห้อง'}</button>
       </div>
     </div>
   `));
@@ -395,8 +377,8 @@ function bindLobbyPlayers() {
 }
 
 function leaveRoom() {
-  if (!confirm('ออกจากห้องนี้?')) return;
-  api('leave');
+  if (!confirm(Net.isHost() ? 'ปิดห้องนี้? ผู้เล่นทุกคนจะออกจากเกม' : 'ออกจากห้องนี้?')) return;
+  Net.leave();
   leftRoom();
 }
 
@@ -578,7 +560,7 @@ function renderResults() {
     ${S.round.events.length ? `<section class="panel"><h2>ไทม์ไลน์</h2><ul class="log">${S.round.events.map((e) => `<li><span>${eventText(e)}</span></li>`).join('')}</ul></section>` : ''}
     <div class="stack">
       ${host ? '<button class="big" id="again">เล่นอีกรอบ</button>' : '<p class="muted center">รอหัวห้องเริ่มรอบใหม่…</p>'}
-      <div class="center"><button class="ghost small" id="leave">ออกจากห้อง</button></div>
+      <div class="center"><button class="ghost small" id="leave">${isHost() ? 'ปิดห้อง' : 'ออกจากห้อง'}</button></div>
     </div>
   `));
   const again = document.getElementById('again');
