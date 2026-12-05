@@ -2,22 +2,17 @@
   "name": "403-words",
   "version": "1.0.0",
   "description": "เกมคำต้องห้าม (Forbidden Words) แบบเล่นออนไลน์ สร้างห้องด้วยรหัส",
-  "main": "server.js",
   "scripts": {
-    "start": "node server.js",
-    "dev": "node --watch server.js",
+    "start": "node scripts/serve.js",
+    "dev": "node --watch scripts/serve.js",
     "test": "node --test test/*.test.js"
   },
   "author": "",
   "license": "MIT",
   "dependencies": {
-    "express": "^5.3.0",
-    "socket.io": "^4.8.4"
+    "express": "^5.3.0"
   },
   "engines": {
-    "node": ">=18"
-  },
-  "devDependencies": {
-    "socket.io-client": "^4.8.4"
+    "node": "22.x"
   }
 }

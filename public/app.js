@@ -1,5 +1,4 @@
-/* 403 Words — client */
-const socket = io();
+/* 403 Words — client (HTTP API + polling ใช้ได้บน Vercel) */
 const $app = document.getElementById('app');
 const $modal = document.getElementById('modal');
 const $toast = document.getElementById('toast');
@@ -36,11 +35,27 @@ function toast(msg, ms = 2400) {
   clearTimeout(toast.t);
   toast.t = setTimeout(() => $toast.classList.add('hidden'), ms);
 }
-function emit(ev, data) {
-  return new Promise((res) => socket.emit(ev, data, (r) => {
-    if (r && !r.ok) toast(r.error || 'เกิดข้อผิดพลาด');
-    res(r || { ok: true });
-  }));
+async function api(action, data = {}) {
+  const sess = store.session;
+  try {
+    const res = await fetch('/api/game', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action, code: sess?.code, token: sess?.token, ...data }),
+    });
+    return await res.json();
+  } catch {
+    return { ok: false, network: true, error: 'เชื่อมต่อเซิร์ฟเวอร์ไม่ได้ ลองใหม่อีกครั้ง' };
+  }
+}
+// ส่งคำสั่งไปเซิร์ฟเวอร์ แล้วอัปเดตหน้าจอด้วยสถานะที่ได้กลับมา
+async function emit(action, data) {
+  const r = await api(action, data);
+  if (r.ok && r.token) store.session = { code: r.code, token: r.token };
+  if (r.state) applyState(r.state);
+  if (!r.ok) (r.gone && store.session ? leftRoom(r.error) : toast(r.error || 'เกิดข้อผิดพลาด'));
+  if (r.ok && r.token) schedulePoll();
+  return r;
 }
 const fmtPts = (n) => (n > 0 ? `+${n}` : `${n}`);
 const fmtTime = (ms) => {
@@ -78,25 +93,21 @@ function beep() {
   } catch { /* ignore */ }
 }
 
-// ---------------------------------------------------------------- socket
-socket.on('meta', (m) => {
-  meta = m;
-  render();
-});
-socket.on('connect', () => {
-  const sess = store.session;
-  const urlCode = new URLSearchParams(location.search).get('room');
-  if (sess && (!urlCode || urlCode.toUpperCase() === sess.code)) {
-    socket.emit('join', { code: sess.code, playerId: sess.playerId }, (r) => {
-      if (!r.ok) { store.session = null; S = null; render(); }
-    });
-  }
-});
-socket.on('disconnect', () => toast('การเชื่อมต่อหลุด กำลังเชื่อมต่อใหม่…', 4000));
-socket.on('state', (st) => {
+// ---------------------------------------------------------------- sync
+let lastServerNow = 0;
+let lastJson = '';
+let pollTimer = null;
+let netFails = 0;
+
+function applyState(st) {
+  if (st.serverNow < lastServerNow) return; // คำตอบเก่าที่มาถึงช้า
+  lastServerNow = st.serverNow;
+  clockOffset = st.serverNow - Date.now();
+  const json = JSON.stringify({ ...st, serverNow: 0 });
+  if (json === lastJson && S) return; // ไม่มีอะไรเปลี่ยน ไม่ต้องวาดใหม่
+  lastJson = json;
   const prev = S;
   S = st;
-  clockOffset = st.serverNow - Date.now();
   if (prev && prev.state === 'playing' && st.state === 'guessing' && timeupNotified !== st.round.number) {
     timeupNotified = st.round.number;
     beep();
@@ -105,12 +116,47 @@ socket.on('state', (st) => {
   if (prev?.state !== st.state) closeModal();
   if (new URLSearchParams(location.search).get('room') !== st.code) history.replaceState(null, '', `/?room=${st.code}`);
   render();
-});
-socket.on('kicked', () => {
-  store.session = null; S = null; screen = 'home';
-  toast('คุณถูกเชิญออกจากห้อง');
+}
+
+function leftRoom(msg) {
+  clearTimeout(pollTimer);
+  store.session = null; S = null; lastJson = ''; lastServerNow = 0; screen = 'home';
+  history.replaceState(null, '', '/');
+  closeModal();
+  if (msg) toast(msg, 3500);
   render();
-});
+}
+
+function schedulePoll() {
+  clearTimeout(pollTimer);
+  if (!store.session) return;
+  const fast = S && (S.state === 'playing' || S.state === 'guessing');
+  pollTimer = setTimeout(poll, document.hidden ? 5000 : fast ? 1000 : 1500);
+}
+async function poll() {
+  clearTimeout(pollTimer);
+  if (!store.session) return;
+  const r = await api('state');
+  if (r.ok) {
+    if (netFails >= 3) toast('เชื่อมต่อได้แล้ว');
+    netFails = 0;
+    applyState(r.state);
+  } else if (r.gone) return leftRoom(r.error);
+  else if (++netFails === 3) toast('การเชื่อมต่อหลุด กำลังลองใหม่…', 4000);
+  schedulePoll();
+}
+document.addEventListener('visibilitychange', () => !document.hidden && store.session && poll());
+
+async function init() {
+  const r = await api('meta');
+  if (r.ok) meta = r.meta;
+  else toast(r.error || 'โหลดข้อมูลไม่สำเร็จ', 5000);
+  // กลับเข้าห้องเดิมอัตโนมัติ (รีเฟรชหน้า / เปิดแอปใหม่)
+  const sess = store.session;
+  const urlCode = new URLSearchParams(location.search).get('room');
+  if (sess && (!urlCode || urlCode.toUpperCase() === sess.code)) await poll();
+  if (!S) render();
+}
 
 // ---------------------------------------------------------------- render
 function render() {
@@ -155,8 +201,7 @@ function renderHome() {
     const name = getName(); if (!name) return;
     const code = document.getElementById('code').value.trim().toUpperCase();
     if (code.length < 5) return toast('กรุณาใส่รหัสห้อง 5 ตัว');
-    const r = await emit('join', { code, name });
-    if (r.ok) store.session = { code: r.code, playerId: r.playerId };
+    await emit('join', { code, name, token: null });
   };
   document.getElementById('code').addEventListener('keydown', (e) => e.key === 'Enter' && document.getElementById('joinBtn').click());
   document.getElementById('createBtn').onclick = () => {
@@ -246,8 +291,7 @@ function renderCreate() {
   document.getElementById('go').onclick = async () => {
     const ta = document.getElementById('customWords');
     if (ta) draft.customWords = ta.value.split(/[\n,]/).map((w) => w.trim()).filter(Boolean);
-    const r = await emit('create', { name: store.name, settings: draft });
-    if (r.ok) store.session = { code: r.code, playerId: r.playerId };
+    await emit('create', { name: store.name, settings: draft });
   };
 }
 
@@ -322,7 +366,7 @@ function renderLobby() {
   if (host) {
     const d = JSON.parse(settingsJson);
     const form = document.getElementById('form');
-    form.appendChild(settingsForm(d, (nd) => emit('updateSettings', nd)));
+    form.appendChild(settingsForm(d, (nd) => emit('updateSettings', { settings: nd })));
     if (detailsOpen) form.querySelector('details').open = true;
   }
   bindLobbyPlayers();
@@ -334,28 +378,26 @@ function renderLobby() {
     if (navigator.share) navigator.share({ title: 'มาเล่นคำต้องห้ามกัน', text: `รหัสห้อง ${S.code}`, url: link }).catch(() => {});
     else copy(link, 'คัดลอกลิงก์แล้ว');
   };
-  document.getElementById('shuffle') && (document.getElementById('shuffle').onclick = () => socket.emit('shuffleTeams'));
+  document.getElementById('shuffle') && (document.getElementById('shuffle').onclick = () => emit('shuffleTeams'));
   document.getElementById('start') && (document.getElementById('start').onclick = () => emit('start'));
-  document.getElementById('reset') && (document.getElementById('reset').onclick = () => confirm('รีเซ็ตคะแนนรวมของทุกคน?') && socket.emit('resetScores'));
+  document.getElementById('reset') && (document.getElementById('reset').onclick = () => confirm('รีเซ็ตคะแนนรวมของทุกคน?') && emit('resetScores'));
   document.getElementById('leave').onclick = leaveRoom;
 }
 
 function bindLobbyPlayers() {
   document.querySelectorAll('[data-team]').forEach((b) => (b.onclick = () => {
     const p = player(b.dataset.team);
-    socket.emit('setTeam', { playerId: p.id, team: p.team === 'red' ? 'blue' : 'red' });
+    emit('setTeam', { playerId: p.id, team: p.team === 'red' ? 'blue' : 'red' });
   }));
   document.querySelectorAll('[data-kick]').forEach((b) => (b.onclick = () => {
-    if (confirm(`เชิญ ${player(b.dataset.kick).name} ออกจากห้อง?`)) socket.emit('kick', { playerId: b.dataset.kick });
+    if (confirm(`เชิญ ${player(b.dataset.kick).name} ออกจากห้อง?`)) emit('kick', { playerId: b.dataset.kick });
   }));
 }
 
 function leaveRoom() {
   if (!confirm('ออกจากห้องนี้?')) return;
-  socket.emit('leave');
-  store.session = null; S = null; screen = 'home';
-  history.replaceState(null, '', '/');
-  render();
+  api('leave');
+  leftRoom();
 }
 
 // ---------------------------------------------------------------- playing
@@ -414,9 +456,9 @@ function renderPlaying() {
   `));
   $app.querySelectorAll('[data-kill]').forEach((b) => (b.onclick = () => openKillDialog(b.dataset.kill)));
   $app.querySelectorAll('[data-undo]').forEach((b) => (b.onclick = () => emit('undoKill', { eventId: b.dataset.undo })));
-  $app.querySelectorAll('[data-add]').forEach((b) => (b.onclick = () => socket.emit('addTime', { seconds: Number(b.dataset.add) })));
+  $app.querySelectorAll('[data-add]').forEach((b) => (b.onclick = () => emit('addTime', { seconds: Number(b.dataset.add) })));
   const endNow = document.getElementById('endNow');
-  if (endNow) endNow.onclick = () => confirm('จบรอบนี้ทันที?') && socket.emit('endRound');
+  if (endNow) endNow.onclick = () => confirm('จบรอบนี้ทันที?') && emit('endRound');
   tickTimer();
 }
 
@@ -482,7 +524,7 @@ function renderGuessing() {
   `));
   $app.querySelectorAll('[data-guess]').forEach((b) => (b.onclick = () => emit('guess', { playerId: b.dataset.guess, correct: b.dataset.correct === '1' })));
   const skip = document.getElementById('skip');
-  if (skip) skip.onclick = () => confirm('ข้ามการทายของคนที่ยังไม่กด?') && socket.emit('endRound');
+  if (skip) skip.onclick = () => confirm('ข้ามการทายของคนที่ยังไม่กด?') && emit('endRound');
 }
 
 // ---------------------------------------------------------------- results
@@ -540,7 +582,7 @@ function renderResults() {
     </div>
   `));
   const again = document.getElementById('again');
-  if (again) again.onclick = () => socket.emit('backToLobby');
+  if (again) again.onclick = () => emit('backToLobby');
   document.getElementById('leave').onclick = leaveRoom;
 }
 
@@ -567,4 +609,4 @@ document.getElementById('rulesBtn').onclick = () => {
   `);
 };
 
-render();
+init();
