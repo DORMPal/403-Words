@@ -85,7 +85,10 @@ function beep() {
 // ---------------------------------------------------------------- sync
 let lastJson = '';
 
+let lastServerNow = 0;
 function applyState(st) {
+  if (S && st.code === S.code && st.serverNow < lastServerNow) return; // ข้อความเก่าที่มาถึงช้า
+  lastServerNow = st.serverNow;
   clockOffset = st.serverNow - Date.now();
   const json = JSON.stringify({ ...st, serverNow: 0 });
   if (json === lastJson && S) return; // ไม่มีอะไรเปลี่ยน ไม่ต้องวาดใหม่
@@ -103,7 +106,7 @@ function applyState(st) {
 }
 
 function leftRoom(msg) {
-  store.session = null; S = null; lastJson = ''; screen = 'home';
+  store.session = null; S = null; lastJson = ''; lastServerNow = 0; screen = 'home';
   history.replaceState(null, '', '/');
   closeModal();
   if (msg) toast(msg, 3500);

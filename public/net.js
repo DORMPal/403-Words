@@ -1,250 +1,278 @@
-/* 403 Words — การเชื่อมต่อแบบ peer-to-peer (WebRTC ผ่าน PeerJS)
+/* 403 Words — การเชื่อมต่อผ่านตัวกลาง MQTT สาธารณะ (WebSocket)
  * หัวห้อง = เซิร์ฟเวอร์: เก็บสถานะเกมทั้งหมดในเบราว์เซอร์ของตัวเอง
- * ผู้เล่นคนอื่นต่อตรงเข้าหัวห้อง ไม่ต้องมีฐานข้อมูลหรือเซิร์ฟเวอร์ของเราเอง
+ * ผู้เล่นส่งข้อความหาหัวห้องผ่านตัวกลาง MQTT ฟรี (ต่อได้ทุกเครือข่าย ไม่ต้องมีฐานข้อมูล)
+ * ข้อความเข้ารหัส AES-GCM ด้วยกุญแจที่ได้จากรหัสห้อง ตัวกลางมองไม่เห็นเนื้อหา
  */
 (function () {
-  const PREFIX = 'fw403-';
+  const DEFAULT_BROKERS = [
+    'wss://broker.emqx.io:8084/mqtt',
+    'wss://broker.hivemq.com:8884/mqtt',
+    'wss://test.mosquitto.org:8081/mqtt',
+  ];
   const HOST_KEY = 'fw_host'; // หัวห้องเก็บห้องไว้ เผื่อรีเฟรชหน้าแล้วกลับมาเปิดห้องต่อได้
   const HOST_TTL = 6 * 60 * 60 * 1000;
-  const REQUEST_TIMEOUT = 10_000;
+  const CONNECT_TIMEOUT = 8000;
+  const REQUEST_TIMEOUT = 8000;
+  const PING_MS = 3000;
+  const HOST_SILENT_MS = 12_000; // ไม่ได้ยินหัวห้องนานเท่านี้ = หลุด
+  const HOST_GONE_MS = 120_000; // ไม่ได้ยินหัวห้องนานเท่านี้ = ห้องปิด
 
-  const Net = {
-    onState: () => {},
-    onGone: () => {},
-    onStatus: () => {},
-    role: null, // 'host' | 'client' | null
-  };
+  const Net = { onState: () => {}, onGone: () => {}, onStatus: () => {} };
 
-  // ตั้งค่าเซิร์ฟเวอร์จับคู่ (signaling) เองได้ด้วย ?peer=host:port (ใช้ตอนทดสอบ) ค่าเริ่มต้นใช้ PeerJS Cloud ฟรี
-  function peerOptions() {
-    const q = new URLSearchParams(location.search).get('peer');
-    if (q) localStorage.setItem('fw_peer', q);
-    const cfg = q || localStorage.getItem('fw_peer');
-    if (!cfg) return { debug: 0 };
-    const [host, port] = cfg.split(':');
-    return { host, port: Number(port) || 9000, path: '/', secure: false, debug: 0 };
-  }
-
-  function openPeer(id) {
-    return new Promise((resolve, reject) => {
-      const peer = id ? new Peer(id, peerOptions()) : new Peer(peerOptions());
-      const onErr = (e) => { peer.destroy(); reject(e); };
-      peer.once('open', () => { peer.off('error', onErr); resolve(peer); });
-      peer.once('error', onErr);
-    });
+  // ตั้งตัวกลางเองได้ด้วย ?mqtt=ws://host:port (ใช้ตอนทดสอบ, คั่นหลายตัวด้วย ,)
+  function brokers() {
+    const q = new URLSearchParams(location.search).get('mqtt');
+    if (q) localStorage.setItem('fw_mqtt', q);
+    const cfg = q || localStorage.getItem('fw_mqtt');
+    return cfg ? cfg.split(',') : DEFAULT_BROKERS;
   }
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const errText = (e) => ({
-    'peer-unavailable': 'ไม่พบห้องนี้ (ตรวจสอบรหัส หรือหัวห้องอาจปิดเกมไปแล้ว)',
-    network: 'เชื่อมต่อเซิร์ฟเวอร์จับคู่ไม่ได้ ตรวจสอบอินเทอร์เน็ต',
-    'server-error': 'เซิร์ฟเวอร์จับคู่ขัดข้อง ลองใหม่อีกครั้ง',
-    'browser-incompatible': 'เบราว์เซอร์นี้ไม่รองรับ ลองใช้ Chrome หรือ Safari เวอร์ชันใหม่',
-  }[e && e.type] || 'เชื่อมต่อไม่สำเร็จ ลองใหม่อีกครั้ง');
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  const hex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, '0')).join('');
+  const rid = () => hex(crypto.getRandomValues(new Uint8Array(8)));
+
+  // ---------------------------------------------------------------- crypto / topics
+  async function roomChannel(code) {
+    const digest = await crypto.subtle.digest('SHA-256', enc.encode(`403words:${code}`));
+    const key = await crypto.subtle.importKey('raw', digest, 'AES-GCM', false, ['encrypt', 'decrypt']);
+    const topicHash = hex(await crypto.subtle.digest('SHA-256', enc.encode(`403words-topic:${code}`))).slice(0, 32);
+    return { key, base: `fw403/${topicHash}` };
+  }
+  async function seal(key, obj) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(JSON.stringify(obj))));
+    const out = new Uint8Array(12 + ct.length);
+    out.set(iv);
+    out.set(ct, 12);
+    return out;
+  }
+  async function open(key, payload) {
+    try {
+      const data = new Uint8Array(payload);
+      const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: data.slice(0, 12) }, key, data.slice(12));
+      return JSON.parse(dec.decode(pt));
+    } catch {
+      return null; // ข้อความที่ไม่ใช่ของห้องนี้
+    }
+  }
+
+  // ---------------------------------------------------------------- broker connections
+  function connectBroker(url) {
+    return mqtt.connect(url, {
+      clientId: `fw403_${rid()}`,
+      clean: true,
+      keepalive: 30,
+      reconnectPeriod: 2000,
+      connectTimeout: CONNECT_TIMEOUT,
+      resubscribe: true,
+    });
+  }
+  // รอจนต่อได้อย่างน้อย 1 ตัว
+  function firstConnected(clients) {
+    return new Promise((resolve, reject) => {
+      let done = false;
+      const t = setTimeout(() => { if (!done) { done = true; reject(new Error('timeout')); } }, CONNECT_TIMEOUT + 1000);
+      clients.forEach((c) => c.once('connect', () => { if (!done) { done = true; clearTimeout(t); resolve(c); } }));
+    });
+  }
+  const NO_NET = 'เชื่อมต่อตัวกลางไม่ได้ ตรวจสอบอินเทอร์เน็ตแล้วลองใหม่';
 
   // =========================================================================
-  // หัวห้อง
+  // หัวห้อง: ต่อทุกตัวกลางพร้อมกัน ผู้เล่นใช้ตัวไหนก็คุยกันได้
   // =========================================================================
-  let host = null; // { session, peer, conns: Map<conn, playerId>, timer }
+  let host = null; // { session, ch, mqs, clients: Map<cid, {mq, playerId, seen}>, timer }
 
   function saveHost() {
     if (host) localStorage.setItem(HOST_KEY, JSON.stringify({ ...host.session.toJSON(), savedAt: Date.now() }));
+  }
+
+  async function sendTo(cid, msg) {
+    const c = host && host.clients.get(cid);
+    if (!c || !c.mq.connected) return;
+    c.mq.publish(`${host.ch.base}/c/${cid}`, await seal(host.ch.key, msg), { qos: 0 });
   }
 
   function broadcast() {
     if (!host) return;
     const now = Date.now();
     const ids = new Set(host.session.room.players.map((p) => p.id));
-    for (const [conn, pid] of host.conns) {
-      if (!pid) continue;
-      if (!ids.has(pid)) {
-        // ถูกเชิญออกจากห้อง
-        conn.send({ t: 'gone', error: 'คุณถูกเชิญออกจากห้อง' });
-        host.conns.delete(conn);
-        setTimeout(() => conn.close(), 500);
-      } else if (conn.open) conn.send({ t: 'state', state: host.session.view(pid, now) });
+    for (const [cid, c] of host.clients) {
+      if (!c.playerId) continue;
+      if (!ids.has(c.playerId)) {
+        sendTo(cid, { t: 'gone', error: 'คุณถูกเชิญออกจากห้อง' });
+        host.clients.delete(cid);
+      } else sendTo(cid, { t: 'state', state: host.session.view(c.playerId, now) });
     }
     saveHost();
     Net.onState(host.session.view(host.session.hostId, now));
   }
 
-  function acceptConnection(conn) {
-    host.conns.set(conn, null);
-    conn.on('data', (msg) => {
-      if (!host || !msg || typeof msg !== 'object') return;
-      if (msg.t === 'ping') {
-        const pid = host.conns.get(conn);
-        if (pid) host.session.touch(pid);
-        return;
-      }
-      if (msg.t !== 'req') return;
-      const result = host.session.handle(msg.body || {});
-      if (result.playerId) {
-        // ผู้เล่นคนเดียวกันต่อซ้ำจากแท็บ/การเชื่อมต่อใหม่ → ปิดอันเก่า
-        for (const [c, pid] of host.conns) if (pid === result.playerId && c !== conn) { host.conns.delete(c); c.close(); }
-        host.conns.set(conn, result.left ? null : result.playerId);
-      }
-      conn.send({ t: 'res', id: msg.id, result });
-      broadcast();
-    });
-    conn.on('close', () => {
-      if (!host) return;
-      const pid = host.conns.get(conn);
-      host.conns.delete(conn);
-      if (pid && ![...host.conns.values()].includes(pid)) host.session.offline(pid);
-      broadcast();
-    });
-    conn.on('error', () => {});
+  async function onHostMessage(mq, payload) {
+    if (!host) return;
+    const msg = await open(host.ch.key, payload);
+    if (!host || !msg || !msg.from) return;
+    const now = Date.now();
+    let c = host.clients.get(msg.from);
+    if (!c) host.clients.set(msg.from, (c = { mq, playerId: null, seen: now }));
+    c.mq = mq; // ตอบกลับทางตัวกลางที่ผู้เล่นใช้อยู่
+    c.seen = now;
+
+    if (msg.t === 'ping') {
+      const p = host.session.playerByToken(msg.token);
+      if (!p) return sendTo(msg.from, { t: 'gone', error: 'คุณไม่ได้อยู่ในห้องนี้แล้ว' });
+      host.session.touch(p.id, now);
+      if (c.playerId !== p.id) { c.playerId = p.id; broadcast(); } // ผู้เล่นต่อกลับมา (หรือหัวห้องเพิ่งรีเฟรช)
+      else sendTo(msg.from, { t: 'pong' });
+      return;
+    }
+    if (msg.t !== 'req') return;
+    const result = host.session.handle(msg.body || {}, now);
+    if (result.playerId) {
+      for (const [cid, other] of host.clients) if (cid !== msg.from && other.playerId === result.playerId) host.clients.delete(cid);
+      c.playerId = result.left ? null : result.playerId;
+    }
+    await sendTo(msg.from, { t: 'res', id: msg.id, result });
+    if (result.ok) broadcast();
   }
 
-  async function startHosting(session, { retries = 0 } = {}) {
-    let peer;
-    for (let i = 0; ; i++) {
-      try {
-        peer = await openPeer(PREFIX + session.room.code);
-        break;
-      } catch (e) {
-        // หลังรีเฟรช รหัสเดิมอาจยังค้างที่เซิร์ฟเวอร์จับคู่สักครู่
-        if (e.type === 'unavailable-id' && i < retries) {
-          Net.onStatus('กำลังเปิดห้องเดิมอีกครั้ง…');
-          await sleep(2000);
-          continue;
-        }
-        throw e;
-      }
+  async function startHosting(session) {
+    const ch = await roomChannel(session.room.code);
+    const mqs = brokers().map(connectBroker);
+    try {
+      await firstConnected(mqs);
+    } catch {
+      mqs.forEach((m) => m.end(true));
+      throw new Error(NO_NET);
     }
-    host = { session, peer, conns: new Map() };
-    Net.role = 'host';
-    peer.on('connection', acceptConnection);
-    peer.on('disconnected', () => { if (host && !peer.destroyed) peer.reconnect(); });
-    peer.on('error', (e) => { if (e.type === 'network' || e.type === 'server-error') Net.onStatus('สัญญาณจับคู่หลุด กำลังเชื่อมต่อใหม่…'); });
-    // นาฬิกาเกม: เช็กหมดเวลา + อัปเดตสถานะออนไลน์ให้ทุกคน
+    host = { session, ch, mqs, clients: new Map() };
+    for (const mq of mqs) {
+      mq.on('connect', () => mq.subscribe(`${ch.base}/h`, { qos: 0 }));
+      if (mq.connected) mq.subscribe(`${ch.base}/h`, { qos: 0 });
+      mq.on('message', (_topic, payload) => onHostMessage(mq, payload));
+      mq.on('error', () => {});
+    }
+    // นาฬิกาเกม: เช็กหมดเวลา + สถานะออนไลน์ + ลบผู้เล่นที่เงียบไปนาน
     let lastSig = '';
     host.timer = setInterval(() => {
-      const changed = Game.tick(host.session.room, Date.now());
-      const sig = JSON.stringify(host.session.view(host.session.hostId).players.map((p) => p.connected));
+      if (!host) return;
+      const now = Date.now();
+      for (const [cid, c] of host.clients) {
+        if (now - c.seen > 15_000 && c.playerId) host.session.offline(c.playerId);
+        if (now - c.seen > 120_000) host.clients.delete(cid);
+      }
+      const changed = Game.tick(host.session.room, now);
+      const sig = JSON.stringify(host.session.view(host.session.hostId, now).players.map((p) => p.connected));
       if (changed || sig !== lastSig) { lastSig = sig; broadcast(); }
-    }, 500);
+      const online = mqs.some((m) => m.connected);
+      if (!online && host.wasOnline) Net.onStatus('อินเทอร์เน็ตหลุด กำลังเชื่อมต่อใหม่…');
+      if (online && host.wasOnline === false) Net.onStatus('เชื่อมต่อได้แล้ว');
+      host.wasOnline = online;
+    }, 1000);
     broadcast();
   }
 
   function stopHosting() {
     if (!host) return;
-    clearInterval(host.timer);
-    for (const conn of host.conns.keys()) {
-      try { conn.send({ t: 'gone', error: 'หัวห้องปิดห้องแล้ว' }); } catch { /* ignore */ }
-    }
-    const peer = host.peer;
-    setTimeout(() => peer.destroy(), 300);
+    const h = host;
+    clearInterval(h.timer);
+    Promise.all([...h.clients.keys()].map((cid) => sendTo(cid, { t: 'gone', error: 'หัวห้องปิดห้องแล้ว' })))
+      .finally(() => setTimeout(() => h.mqs.forEach((m) => m.end()), 500));
     host = null;
     localStorage.removeItem(HOST_KEY);
   }
 
   // =========================================================================
-  // ผู้เล่น (client)
+  // ผู้เล่น
   // =========================================================================
-  let client = null; // { peer, conn, code, token, pending: Map, ping, closing }
+  let client = null; // { cid, ch, mq, code, token, pending, lastHeard, timer }
   let reqSeq = 0;
 
-  function connectTo(code) {
-    return new Promise((resolve, reject) => {
-      const conn = client.peer.connect(PREFIX + code, { reliable: true });
-      const t = setTimeout(() => { cleanup(); conn.close(); reject({ type: 'timeout' }); }, 12_000);
-      const onPeerErr = (e) => { cleanup(); reject(e); };
-      const cleanup = () => { clearTimeout(t); client.peer.off('error', onPeerErr); };
-      client.peer.once('error', onPeerErr);
-      conn.once('open', () => { cleanup(); resolve(conn); });
-    });
+  async function clientSend(msg) {
+    if (!client || !client.mq.connected) return false;
+    client.mq.publish(`${client.ch.base}/h`, await seal(client.ch.key, { ...msg, from: client.cid }), { qos: 0 });
+    return true;
   }
 
-  function bindConn(conn) {
-    client.conn = conn;
-    conn.on('data', (msg) => {
-      if (!msg || typeof msg !== 'object') return;
-      if (msg.t === 'res') {
-        const p = client.pending.get(msg.id);
-        if (p) { client.pending.delete(msg.id); clearTimeout(p.timer); p.resolve(msg.result); }
-      } else if (msg.t === 'state') Net.onState(msg.state);
-      else if (msg.t === 'gone') { const c = client; endClient(); Net.onGone(msg.error, c.code); }
-    });
-    conn.on('close', () => { if (client && client.conn === conn && !client.closing) reconnect(); });
-    conn.on('error', () => {});
-  }
-
-  function rawRequest(body) {
-    return new Promise((resolve) => {
-      if (!client || !client.conn || !client.conn.open) return resolve({ ok: false, error: 'ยังเชื่อมต่อหัวห้องไม่ได้ กำลังลองใหม่…' });
+  function request(body, timeout = REQUEST_TIMEOUT) {
+    return new Promise(async (resolve) => {
       const id = ++reqSeq;
-      const timer = setTimeout(() => { client.pending.delete(id); resolve({ ok: false, error: 'หัวห้องไม่ตอบสนอง ลองใหม่อีกครั้ง' }); }, REQUEST_TIMEOUT);
-      client.pending.set(id, { resolve, timer });
-      client.conn.send({ t: 'req', id, body });
+      const c = client;
+      const timer = setTimeout(() => { c.pending.delete(id); resolve({ ok: false, timeout: true, error: 'หัวห้องไม่ตอบสนอง ลองใหม่อีกครั้ง' }); }, timeout);
+      c.pending.set(id, { resolve, timer });
+      if (!(await clientSend({ t: 'req', id, body }))) {
+        clearTimeout(timer);
+        c.pending.delete(id);
+        resolve({ ok: false, error: 'ยังเชื่อมต่อไม่ได้ กำลังลองใหม่…' });
+      }
     });
+  }
+
+  async function onClientMessage(payload) {
+    const c = client;
+    if (!c) return;
+    const msg = await open(c.ch.key, payload);
+    if (!msg || client !== c) return;
+    c.lastHeard = Date.now();
+    if (c.silent) { c.silent = false; Net.onStatus('เชื่อมต่อได้แล้ว'); }
+    if (msg.t === 'res') {
+      const p = c.pending.get(msg.id);
+      if (p) { c.pending.delete(msg.id); clearTimeout(p.timer); p.resolve(msg.result); }
+    } else if (msg.t === 'state') Net.onState(msg.state);
+    else if (msg.t === 'gone') { endClient(); Net.onGone(msg.error); }
   }
 
   async function startClient(code, joinBody) {
     endClient();
-    let peer;
+    const ch = await roomChannel(code);
+    const cid = rid();
+    const mqs = brokers().map(connectBroker);
+    let mq;
     try {
-      peer = await openPeer();
-    } catch (e) {
-      return { ok: false, error: errText(e) };
+      mq = await firstConnected(mqs);
+    } catch {
+      mqs.forEach((m) => m.end(true));
+      return { ok: false, error: NO_NET };
     }
-    client = { peer, code, token: joinBody.token || null, pending: new Map(), closing: false };
-    Net.role = 'client';
-    peer.on('disconnected', () => { if (client && client.peer === peer && !peer.destroyed) peer.reconnect(); });
-    try {
-      bindConn(await connectTo(code));
-    } catch (e) {
-      endClient();
-      return { ok: false, error: errText(e), gone: e.type === 'peer-unavailable' };
-    }
-    const r = await rawRequest({ action: 'join', ...joinBody });
-    if (!r.ok) { endClient(); return r; }
-    client.token = r.token;
-    client.ping = setInterval(() => client && client.conn && client.conn.open && client.conn.send({ t: 'ping' }), 4000);
-    return r;
-  }
+    mqs.filter((m) => m !== mq).forEach((m) => m.end(true));
+    client = { cid, ch, mq, code, token: null, pending: new Map(), lastHeard: Date.now(), silent: false };
+    const inbox = `${ch.base}/c/${cid}`;
+    await new Promise((r) => mq.subscribe(inbox, { qos: 0 }, r));
+    mq.on('message', (_t, payload) => onClientMessage(payload));
+    mq.on('error', () => {});
 
-  let reconnecting = false;
-  async function reconnect() {
-    if (reconnecting || !client) return;
-    reconnecting = true;
-    const c = client;
-    Net.onStatus('การเชื่อมต่อหลุด กำลังเชื่อมต่อใหม่…');
-    const deadline = Date.now() + 90_000;
-    let misses = 0;
-    while (client === c && Date.now() < deadline) {
-      try {
-        if (c.peer.disconnected && !c.peer.destroyed) c.peer.reconnect();
-        const conn = await connectTo(c.code);
-        if (client !== c) { conn.close(); break; }
-        bindConn(conn);
-        const r = await rawRequest({ action: 'join', token: c.token });
-        if (r.ok) { Net.onStatus('เชื่อมต่อได้แล้ว'); Net.onState(r.state); break; }
-        if (r.gone) { endClient(); Net.onGone(r.error, c.code); break; }
-        await sleep(2000);
-      } catch (e) {
-        if (e && e.type === 'peer-unavailable' && ++misses >= 8) {
-          endClient();
-          Net.onGone('หัวห้องออกจากเกมแล้ว ห้องนี้ปิดไปแล้ว', c.code);
-          break;
-        }
-        await sleep(2000);
-      }
+    // ส่งคำขอเข้าห้อง ลองซ้ำเผื่อข้อความแรกหาย
+    let r;
+    for (let i = 0; i < 2; i++) {
+      r = await request({ action: 'join', ...joinBody }, 6000);
+      if (!r.timeout) break;
     }
-    if (client === c && (!c.conn || !c.conn.open)) { endClient(); Net.onGone('เชื่อมต่อหัวห้องไม่ได้ ห้องอาจปิดไปแล้ว', c.code); }
-    reconnecting = false;
+    if (!r.ok) {
+      endClient();
+      if (r.timeout) return { ok: false, gone: true, error: 'ไม่พบห้องนี้ (ตรวจสอบรหัส หรือหัวห้องอาจปิดเกมไปแล้ว)' };
+      return r;
+    }
+    client.token = r.token;
+    // ping บอกหัวห้องว่ายังอยู่ และตรวจว่าหัวห้องยังอยู่
+    client.timer = setInterval(() => {
+      const c = client;
+      if (!c) return;
+      clientSend({ t: 'ping', token: c.token });
+      const quiet = Date.now() - c.lastHeard;
+      if (quiet > HOST_SILENT_MS && !c.silent) { c.silent = true; Net.onStatus('ขาดการติดต่อหัวห้อง กำลังรอ…'); }
+      if (quiet > HOST_GONE_MS) { endClient(); Net.onGone('ติดต่อหัวห้องไม่ได้ ห้องนี้อาจปิดไปแล้ว'); }
+    }, PING_MS);
+    return r;
   }
 
   function endClient() {
     if (!client) return;
     const c = client;
     client = null;
-    c.closing = true;
-    clearInterval(c.ping);
+    clearInterval(c.timer);
     for (const p of c.pending.values()) { clearTimeout(p.timer); p.resolve({ ok: false, error: 'ยกเลิกแล้ว' }); }
-    try { c.conn && c.conn.close(); } catch { /* ignore */ }
-    setTimeout(() => c.peer.destroy(), 200);
+    setTimeout(() => c.mq.end(), 300);
   }
 
   // =========================================================================
@@ -259,16 +287,12 @@
     } catch (e) {
       return { ok: false, error: e.message };
     }
-    for (let i = 0; i < 3; i++) {
-      try {
-        await startHosting(session);
-        return { ok: true, code: session.room.code, token: session.hostToken, host: true };
-      } catch (e) {
-        if (e.type !== 'unavailable-id') return { ok: false, error: errText(e) };
-        session.room.code = Game.HostSession.create(body).room.code; // รหัสชนกัน สุ่มใหม่
-      }
+    try {
+      await startHosting(session);
+    } catch (e) {
+      return { ok: false, error: e.message };
     }
-    return { ok: false, error: 'สร้างห้องไม่สำเร็จ ลองใหม่อีกครั้ง' };
+    return { ok: true, code: session.room.code, token: session.hostToken, host: true };
   };
 
   Net.joinRoom = (code, body) => startClient(String(code).trim().toUpperCase(), body);
@@ -280,10 +304,10 @@
       try { saved = JSON.parse(localStorage.getItem(HOST_KEY)); } catch { /* ignore */ }
       if (!saved || saved.room.code !== sess.code || Date.now() - saved.savedAt > HOST_TTL) return { ok: false, gone: true, error: 'ห้องเดิมหมดอายุแล้ว' };
       try {
-        await startHosting(new Game.HostSession(saved), { retries: 15 });
+        await startHosting(new Game.HostSession(saved));
         return { ok: true };
       } catch (e) {
-        return { ok: false, gone: true, error: errText(e) };
+        return { ok: false, error: e.message };
       }
     }
     return startClient(sess.code, { token: sess.token });
@@ -295,21 +319,20 @@
       if (r.ok) broadcast();
       return r;
     }
-    if (client) return rawRequest({ ...data, action, token: client.token });
+    if (client) return request({ ...data, action, token: client.token });
     return { ok: false, error: 'ยังไม่ได้อยู่ในห้อง', gone: true };
   };
 
   Net.leave = async () => {
     if (host) stopHosting();
     else if (client) {
-      await rawRequest({ action: 'leave', token: client.token });
+      await request({ action: 'leave', token: client.token }, 3000);
       endClient();
     }
-    Net.role = null;
   };
 
   Net.isHost = () => !!host;
-  Net.peerCount = () => (host ? [...host.conns.values()].filter(Boolean).length : 0);
+  Net.peerCount = () => (host ? [...host.clients.values()].filter((c) => c.playerId).length : 0);
 
   window.Net = Net;
 })();
